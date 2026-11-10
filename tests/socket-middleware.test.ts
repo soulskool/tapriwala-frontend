@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SOCKET_EVENTS } from '@/lib/constants';
 import type { KdsTicket, KitchenQueueResponse, MenuCategory } from '@/lib/types';
@@ -20,6 +20,10 @@ import type { KdsTicket, KitchenQueueResponse, MenuCategory } from '@/lib/types'
 class FakeSocket {
   handlers = new Map<string, ((payload?: unknown) => void)[]>();
   disconnected = false;
+  connected = true;
+  /** False once the server has refused it: Socket.IO stops retrying then. */
+  active = true;
+  connectCalls = 0;
 
   on(event: string, handler: (payload?: unknown) => void): this {
     const existing = this.handlers.get(event) ?? [];
@@ -34,6 +38,11 @@ class FakeSocket {
 
   disconnect(): this {
     this.disconnected = true;
+    return this;
+  }
+
+  connect(): this {
+    this.connectCalls += 1;
     return this;
   }
 
@@ -55,8 +64,15 @@ vi.mock('socket.io-client', () => ({
 }));
 
 const { makeStore } = await import('@/store');
-const { socketConnectRequested, socketDisconnectRequested } =
-  await import('@/store/socket/socket-middleware');
+const {
+  NAV_GRACE_MS,
+  RETRY_MIN_MS,
+  WAKE_RESYNC_MS,
+  socketConnectRequested,
+  socketDisconnectRequested,
+} = await import('@/store/socket/socket-middleware');
+const { createCoalescer } = await import('@/store/socket/coalesce');
+const { signedIn, signedOut } = await import('@/store/slices/auth-slice');
 const { kitchenApi } = await import('@/store/api/kitchen-api');
 const { customerApi } = await import('@/store/api/customer-api');
 
@@ -95,6 +111,12 @@ function ticket(over: Partial<KdsTicket> = {}): KdsTicket {
     ],
     ...over,
   };
+}
+
+/** Hides or shows the page, as a tablet does when its screen sleeps. */
+function setVisibility(state: 'hidden' | 'visible'): void {
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state });
+  document.dispatchEvent(new Event('visibilitychange'));
 }
 
 const queue = (): KitchenQueueResponse => ({
@@ -172,8 +194,244 @@ describe('socket connection', () => {
     expect(store.getState().ui.connection).toBe('offline');
 
     fakeSocket.fire('connect');
-    store.dispatch(socketDisconnectRequested());
+    store.dispatch(signedOut());
     expect(store.getState().ui.connection).toBe('offline');
+  });
+});
+
+describe('the connection repairs itself', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    ioOptions.mockClear();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('dials again when the server hangs up on purpose', () => {
+    // Socket.IO re-dials a dropped network itself, but not this. The screen
+    // used to sit frozen until someone refreshed it.
+    const store = makeStore();
+    store.dispatch(socketConnectRequested({ mode: 'staff' }));
+    fakeSocket.fire('connect');
+
+    fakeSocket.connected = false;
+    fakeSocket.fire('disconnect', 'io server disconnect');
+    expect(fakeSocket.connectCalls).toBe(0);
+
+    vi.advanceTimersByTime(RETRY_MIN_MS);
+    expect(fakeSocket.connectCalls).toBe(1);
+  });
+
+  it('leaves an ordinary network drop to Socket.IO', () => {
+    const store = makeStore();
+    store.dispatch(socketConnectRequested({ mode: 'staff' }));
+    fakeSocket.fire('connect');
+
+    fakeSocket.connected = false;
+    fakeSocket.fire('disconnect', 'transport close');
+    vi.advanceTimersByTime(60_000);
+    expect(fakeSocket.connectCalls).toBe(0);
+  });
+
+  it('re-checks the login and dials again when the server refuses a staff socket', () => {
+    const store = makeStore();
+    store.dispatch(socketConnectRequested({ mode: 'staff' }));
+
+    fakeSocket.connected = false;
+    fakeSocket.active = false;
+    fakeSocket.fire('connect_error');
+    vi.advanceTimersByTime(RETRY_MIN_MS);
+    expect(fakeSocket.connectCalls).toBe(1);
+  });
+
+  it('does not keep dialling a guest whose table the server refused', () => {
+    const store = makeStore();
+    store.dispatch(socketConnectRequested({ mode: 'customer', tableCode: 'L5' }));
+
+    fakeSocket.connected = false;
+    fakeSocket.active = false;
+    fakeSocket.fire('connect_error');
+    vi.advanceTimersByTime(60_000);
+    expect(fakeSocket.connectCalls).toBe(0);
+  });
+
+  it('dials at once when the tablet wakes with its socket down', () => {
+    const store = makeStore();
+    store.dispatch(socketConnectRequested({ mode: 'staff' }));
+    fakeSocket.fire('connect');
+    fakeSocket.connected = false;
+
+    setVisibility('hidden');
+    setVisibility('visible');
+    expect(fakeSocket.connectCalls).toBe(1);
+
+    store.dispatch(signedOut());
+  });
+
+  it('re-reads the board after a long sleep, even if the socket looks up', async () => {
+    const store = makeStore();
+    store.dispatch(socketConnectRequested({ mode: 'staff' }));
+    fakeSocket.fire('connect');
+    await store.dispatch(kitchenApi.util.upsertQueryData('queue', undefined, queue()));
+
+    setVisibility('hidden');
+    vi.advanceTimersByTime(WAKE_RESYNC_MS);
+    setVisibility('visible');
+
+    expect(kitchenApi.endpoints.queue.select(undefined)(store.getState()).data).toBeUndefined();
+    store.dispatch(signedOut());
+  });
+
+  it('does not re-read after a glance away', async () => {
+    const store = makeStore();
+    store.dispatch(socketConnectRequested({ mode: 'staff' }));
+    fakeSocket.fire('connect');
+    await store.dispatch(kitchenApi.util.upsertQueryData('queue', undefined, queue()));
+
+    setVisibility('hidden');
+    vi.advanceTimersByTime(2_000);
+    setVisibility('visible');
+
+    expect(kitchenApi.endpoints.queue.select(undefined)(store.getState()).data).toBeDefined();
+    store.dispatch(signedOut());
+  });
+});
+
+describe('moving between staff screens', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    ioOptions.mockClear();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('keeps the same socket from one screen to the next', () => {
+    // Admin → Kitchen unmounts one guard and mounts another. Nothing
+    // broadcast in between may be lost to a reconnect.
+    const store = makeStore();
+    store.dispatch(socketConnectRequested({ mode: 'staff' }));
+    const first = fakeSocket;
+    first.fire('connect');
+
+    store.dispatch(socketDisconnectRequested());
+    store.dispatch(socketConnectRequested({ mode: 'staff' }));
+    vi.advanceTimersByTime(NAV_GRACE_MS * 2);
+
+    expect(ioOptions).toHaveBeenCalledTimes(1);
+    expect(first.disconnected).toBe(false);
+    expect(store.getState().ui.connection).toBe('online');
+  });
+
+  it('closes the socket when no screen comes back for it', () => {
+    const store = makeStore();
+    store.dispatch(socketConnectRequested({ mode: 'staff' }));
+    fakeSocket.fire('connect');
+
+    store.dispatch(socketDisconnectRequested());
+    expect(fakeSocket.disconnected).toBe(false);
+
+    vi.advanceTimersByTime(NAV_GRACE_MS);
+    expect(fakeSocket.disconnected).toBe(true);
+    expect(store.getState().ui.connection).toBe('offline');
+  });
+
+  it('never hands a kept socket to the next person who signs in', () => {
+    const store = makeStore();
+    store.dispatch(socketConnectRequested({ mode: 'staff' }));
+    const previous = fakeSocket;
+    store.dispatch(socketDisconnectRequested());
+
+    store.dispatch(signedIn({ id: 'u2', name: 'Cook', role: 'kitchen' }));
+    expect(previous.disconnected).toBe(true);
+
+    store.dispatch(socketConnectRequested({ mode: 'staff' }));
+    expect(ioOptions).toHaveBeenCalledTimes(2);
+  });
+
+  it('closes at once on sign-out, with no grace', () => {
+    const store = makeStore();
+    store.dispatch(socketConnectRequested({ mode: 'staff' }));
+
+    store.dispatch(signedOut());
+    expect(fakeSocket.disconnected).toBe(true);
+  });
+});
+
+describe('a burst of events', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('reaches the cache on the next tick when it is a lone event', async () => {
+    // A new order must still land on the board at once.
+    const store = makeStore();
+    store.dispatch(socketConnectRequested({ mode: 'staff' }));
+    await store.dispatch(kitchenApi.util.upsertQueryData('queue', undefined, queue()));
+
+    fakeSocket.fire(SOCKET_EVENTS.ROUND_NEW, { sessionId: 's1', tableId: 't1', tableCode: 'O3' });
+    vi.advanceTimersByTime(0);
+
+    expect(kitchenApi.endpoints.queue.select(undefined)(store.getState()).data).toBeUndefined();
+  });
+});
+
+describe('createCoalescer', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const grid = { type: 'tableApi/invalidateTags', payload: ['LiveGrid'] };
+  const ready = { type: 'kitchenApi/invalidateTags', payload: ['Ready'] };
+
+  it('sends the first request on the next tick', () => {
+    const dispatch = vi.fn();
+    const later = createCoalescer(dispatch, 400);
+
+    later(grid);
+    expect(dispatch).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(0);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('turns four item ticks into one re-read per list', () => {
+    // A cook marking four items ready: before, four re-reads of the grid on
+    // every device. Now the first goes at once and the rest share one.
+    const dispatch = vi.fn();
+    const later = createCoalescer(dispatch, 400);
+
+    later(grid);
+    later(ready);
+    vi.advanceTimersByTime(0);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+
+    for (let tick = 0; tick < 3; tick += 1) {
+      vi.advanceTimersByTime(50);
+      later(grid);
+      later(ready);
+    }
+    expect(dispatch).toHaveBeenCalledTimes(2);
+
+    vi.advanceTimersByTime(400);
+    expect(dispatch).toHaveBeenCalledTimes(4);
+    expect(dispatch).toHaveBeenLastCalledWith(ready);
+  });
+
+  it('keeps different sessions apart', () => {
+    const dispatch = vi.fn();
+    const later = createCoalescer(dispatch, 400);
+
+    later({ type: 'sessionApi/invalidateTags', payload: [{ type: 'Session', id: 'a' }] });
+    later({ type: 'sessionApi/invalidateTags', payload: [{ type: 'Session', id: 'b' }] });
+    vi.advanceTimersByTime(0);
+    expect(dispatch).toHaveBeenCalledTimes(2);
   });
 });
 

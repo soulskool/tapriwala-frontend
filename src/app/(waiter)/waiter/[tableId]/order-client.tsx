@@ -16,6 +16,7 @@ import { StatusPill } from '@/components/ui/status-pill';
 import { BillMove } from '@/components/waiter/bill-move';
 import { ItemPicker } from '@/components/waiter/item-picker';
 import { SessionRounds } from '@/components/waiter/session-rounds';
+import { TableTransfer } from '@/components/waiter/table-transfer';
 import { useCart } from '@/hooks/use-cart';
 import { OrderTypeToggle } from '@/components/ui/order-type-pill';
 import {
@@ -318,13 +319,19 @@ export function TableOrderClient({ tableId }: { tableId: string }) {
       </header>
 
       {sessionId ? (
-        <BillMove
-          tile={tile}
-          sessionId={sessionId}
-          detail={detail.data}
-          tiles={grid.data?.tables ?? []}
-          canAct={canAct}
-        />
+        <BillMove tile={tile} sessionId={sessionId} detail={detail.data} canAct={canAct} />
+      ) : null}
+
+      {tile.transferredFrom.length > 0 ? (
+        <p className="text-ink-muted flex items-center gap-1.5 text-sm">
+          <IconBillMoved aria-hidden className="size-4 shrink-0" />
+          Transferred from {tile.transferredFrom.join(', ')}
+        </p>
+      ) : null}
+
+      {/* Not while an older moved-bill link is still live: undo that first. */}
+      {sessionId && canAct && !tile.billWithTableCode ? (
+        <TableTransfer tile={tile} sessionId={sessionId} tiles={grid.data?.tables ?? []} />
       ) : null}
 
       {openRequests.length > 0 ? (

@@ -17,7 +17,9 @@ import { socketConnectRequested, socketDisconnectRequested } from './socket-midd
  * asks, so the client never has to police that itself.
  *
  * All event handling lives in `socket-middleware`. This hook owns only the
- * connection's lifetime.
+ * connection's lifetime. Unmounting does not close the socket at once: the
+ * middleware waits a few seconds (`NAV_GRACE_MS`) so the next staff screen,
+ * mounting its own guard, keeps the same connection.
  */
 export function useSocketSync(
   credential: { staff: true; tableCode?: never } | { staff?: false; tableCode: string | null },

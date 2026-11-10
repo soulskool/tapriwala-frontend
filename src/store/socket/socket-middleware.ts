@@ -4,6 +4,7 @@ import { io, type Socket } from 'socket.io-client';
 import { SOCKET_URL } from '@/lib/api-config';
 import { SOCKET_EVENTS } from '@/lib/constants';
 import { adminApi } from '../api/admin-api';
+import { authApi } from '../api/auth-api';
 import { billingApi } from '../api/billing-api';
 import { customerApi } from '../api/customer-api';
 import { kitchenApi } from '../api/kitchen-api';
@@ -11,7 +12,9 @@ import { menuApi } from '../api/menu-api';
 import { serviceRequestApi } from '../api/service-request-api';
 import { sessionApi } from '../api/session-api';
 import { tableApi } from '../api/table-api';
+import { signedIn, signedOut } from '../slices/auth-slice';
 import { connectionChanged } from '../slices/ui-slice';
+import { createCoalescer } from './coalesce';
 
 /**
  * The one place realtime is wired.
@@ -26,6 +29,9 @@ import { connectionChanged } from '../slices/ui-slice';
  *     board on every tap.
  *   • `invalidateTags`  — a structural change (a whole new round). Cheaper to
  *     re-read the truth than to reconstruct it from a payload.
+ *
+ * Invalidations from events are batched (`later`, see `coalesce.ts`): a burst
+ * of item ticks makes each screen re-read once, not once per tap.
  *
  * Note the queries patched below are all keyed on `undefined`. The live
  * screens deliberately fetch unfiltered and filter client-side, so there is
@@ -70,6 +76,34 @@ interface ProductAvailabilityPayload {
   isAvailable: boolean;
 }
 
+// ─── Timings ─────────────────────────────────────────────────────────────────
+
+/** Invalidations arriving this close together go out as one. */
+export const COALESCE_MS = 400;
+
+/**
+ * How long a staff socket outlives the screen that opened it.
+ *
+ * Admin, Kitchen, Billing, Waiter and Printer are separate layouts, each with
+ * its own `AuthGuard`. Moving between them unmounts one and mounts the next a
+ * moment later; without this grace the socket closed and a new one opened on
+ * every move, and anything broadcast in the gap was lost.
+ */
+export const NAV_GRACE_MS = 3_000;
+
+/** First wait before re-dialling a socket the server hung up or refused. */
+export const RETRY_MIN_MS = 2_000;
+const RETRY_MAX_MS = 30_000;
+
+/**
+ * Hidden at least this long, the screen re-reads its data on coming back.
+ *
+ * A tablet that slept may hold a socket that looks connected but is dead, and
+ * Socket.IO only notices after its ping timeout (about 45 seconds). The re-read
+ * puts the truth on screen at once instead.
+ */
+export const WAKE_RESYNC_MS = 30_000;
+
 export const socketMiddleware: Middleware = (store) => {
   /**
    * `updateQueryData` returns a thunk, while `Middleware`'s dispatch is typed
@@ -85,25 +119,38 @@ export const socketMiddleware: Middleware = (store) => {
   let socket: Socket | null = null;
   /** Remembered so customer-scoped caches can be invalidated by their key. */
   let tableCode: string | null = null;
+  /** Who the open socket speaks for: `staff` or `customer:<table>`. */
+  let credentialKey: string | null = null;
+  let teardownTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDelay = RETRY_MIN_MS;
+  let hiddenAt: number | null = null;
+
+  /**
+   * Socket-driven invalidations go through here, not straight to `dispatch`.
+   * In-place patches (`updateQueryData`) and the reconnect resync stay
+   * immediate.
+   */
+  const later = createCoalescer(dispatch, COALESCE_MS);
 
   /** Re-reads every list a floor-wide change can touch. */
   function invalidateFloor(): void {
     // TableMaster and Zone too: a table added, moved or deleted, or a zone
     // renamed, in another admin's tab. Only screens that hold those queries
     // re-fetch, so the floor devices pay nothing for it.
-    dispatch(tableApi.util.invalidateTags(['LiveGrid', 'TableMaster', 'Zone']));
-    dispatch(adminApi.util.invalidateTags(['Overview']));
+    later(tableApi.util.invalidateTags(['LiveGrid', 'TableMaster', 'Zone']));
+    later(adminApi.util.invalidateTags(['Overview']));
   }
 
   function invalidateSession(sessionId: string | undefined): void {
     if (!sessionId) return;
-    dispatch(sessionApi.util.invalidateTags([{ type: 'Session', id: sessionId }]));
-    dispatch(billingApi.util.invalidateTags([{ type: 'Bill', id: sessionId }]));
+    later(sessionApi.util.invalidateTags([{ type: 'Session', id: sessionId }]));
+    later(billingApi.util.invalidateTags([{ type: 'Bill', id: sessionId }]));
   }
 
   function invalidateCustomerViews(): void {
     if (!tableCode) return;
-    dispatch(customerApi.util.invalidateTags(['OrderStatus', 'Table']));
+    later(customerApi.util.invalidateTags(['OrderStatus', 'Table']));
   }
 
   /**
@@ -135,6 +182,70 @@ export const socketMiddleware: Middleware = (store) => {
     }
   }
 
+  /** Re-dials `instance` after a backoff, unless it has been replaced. */
+  function retryLater(instance: Socket): void {
+    if (retryTimer) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (socket === instance && !instance.connected) instance.connect();
+    }, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
+  }
+
+  /**
+   * The screen came back: tab shown again, tablet woke, Wi-Fi returned.
+   *
+   * A socket that is down is dialled at once rather than waiting out its
+   * backoff, and its `connect` re-reads everything. One that still looks up
+   * after a long absence may be dead without knowing it yet, so the screen
+   * re-reads anyway.
+   */
+  function wake(awayMs: number): void {
+    if (!socket) return;
+    if (!socket.connected) socket.connect();
+    else if (awayMs >= WAKE_RESYNC_MS) resyncAfterReconnect();
+  }
+
+  function onVisibilityChange(): void {
+    if (document.visibilityState === 'hidden') {
+      hiddenAt = Date.now();
+      return;
+    }
+    const away = hiddenAt === null ? 0 : Date.now() - hiddenAt;
+    hiddenAt = null;
+    wake(away);
+  }
+
+  function onOnline(): void {
+    wake(0);
+  }
+
+  function listenForWake(on: boolean): void {
+    if (typeof window === 'undefined') return;
+    const method = on ? 'addEventListener' : 'removeEventListener';
+    document[method]('visibilitychange', onVisibilityChange);
+    window[method]('online', onOnline);
+  }
+
+  function clearTimer(timer: ReturnType<typeof setTimeout> | null): null {
+    if (timer) clearTimeout(timer);
+    return null;
+  }
+
+  /** Closes the socket now and forgets who it was for. */
+  function teardown(): void {
+    teardownTimer = clearTimer(teardownTimer);
+    retryTimer = clearTimer(retryTimer);
+    retryDelay = RETRY_MIN_MS;
+    if (socket) listenForWake(false);
+    socket?.disconnect();
+    socket = null;
+    tableCode = null;
+    credentialKey = null;
+    hiddenAt = null;
+    dispatch(connectionChanged('offline'));
+  }
+
   function attach(instance: Socket): void {
     /**
      * True once this socket has connected at least once.
@@ -147,19 +258,39 @@ export const socketMiddleware: Middleware = (store) => {
 
     instance.on('connect', () => {
       dispatch(connectionChanged('online'));
+      retryDelay = RETRY_MIN_MS;
       if (hasConnectedBefore) resyncAfterReconnect();
       hasConnectedBefore = true;
     });
-    instance.on('disconnect', () => dispatch(connectionChanged('offline')));
-    instance.on('connect_error', () => dispatch(connectionChanged('offline')));
+
+    instance.on('disconnect', (reason?: string) => {
+      dispatch(connectionChanged('offline'));
+      // Socket.IO re-dials a dropped network by itself, but not a server
+      // that hung up on purpose. Left alone, the screen stopped updating
+      // until someone refreshed it.
+      if (reason === 'io server disconnect') retryLater(instance);
+    });
+
+    instance.on('connect_error', () => {
+      dispatch(connectionChanged('offline'));
+      // `active` false means the server refused the handshake rather than
+      // being unreachable, and Socket.IO will not try again. For staff that
+      // is almost always a login cookie that ran out: re-ask `/auth/me`, and
+      // a 401 there sends the screen to the PIN pad (`AuthGuard`) instead of
+      // leaving it frozen. If the login is fine it was a blip; dial again.
+      if (!instance.active && credentialKey === 'staff') {
+        dispatch(authApi.util.invalidateTags(['Me']));
+        retryLater(instance);
+      }
+    });
 
     /**
      * A new round is structural — new ticket on the board, new tile colour,
      * new bill line. Re-read rather than trying to splice a ticket in.
      */
     instance.on(SOCKET_EVENTS.ROUND_NEW, (payload: RoundEventPayload) => {
-      dispatch(kitchenApi.util.invalidateTags(['Queue']));
-      dispatch(sessionApi.util.invalidateTags(['SessionList']));
+      later(kitchenApi.util.invalidateTags(['Queue']));
+      later(sessionApi.util.invalidateTags(['SessionList']));
       invalidateSession(payload?.sessionId);
       invalidateFloor();
       invalidateCustomerViews();
@@ -178,46 +309,52 @@ export const socketMiddleware: Middleware = (store) => {
           if (item) item.status = payload.status as typeof item.status;
         }),
       );
-      dispatch(sessionApi.util.invalidateTags([{ type: 'Session', id: payload.sessionId }]));
-      dispatch(kitchenApi.util.invalidateTags(['Ready']));
+      later(sessionApi.util.invalidateTags([{ type: 'Session', id: payload.sessionId }]));
+      later(kitchenApi.util.invalidateTags(['Ready']));
       invalidateFloor();
       invalidateCustomerViews();
     });
 
     /** A whole ticket moved — its status pill and the tile both change. */
     instance.on(SOCKET_EVENTS.ROUND_STATUS, (payload: RoundEventPayload) => {
-      dispatch(kitchenApi.util.invalidateTags(['Queue', 'Ready']));
+      later(kitchenApi.util.invalidateTags(['Queue', 'Ready']));
       invalidateSession(payload?.sessionId);
       invalidateFloor();
       invalidateCustomerViews();
     });
 
-    instance.on(SOCKET_EVENTS.SESSION_STATUS_CHANGE, (payload: RoundEventPayload) => {
-      invalidateSession(payload?.sessionId);
-      dispatch(sessionApi.util.invalidateTags(['SessionList']));
-      dispatch(billingApi.util.invalidateTags(['BillingQueue']));
-      invalidateFloor();
-      invalidateCustomerViews();
-    });
+    instance.on(
+      SOCKET_EVENTS.SESSION_STATUS_CHANGE,
+      (payload: RoundEventPayload & { transferredFrom?: string }) => {
+        invalidateSession(payload?.sessionId);
+        later(sessionApi.util.invalidateTags(['SessionList']));
+        later(billingApi.util.invalidateTags(['BillingQueue']));
+        // A transfer renames the tickets ("M1" is now "L1") without any item
+        // changing, so the kitchen board has to re-read too.
+        if (payload?.transferredFrom) later(kitchenApi.util.invalidateTags(['Queue', 'Ready']));
+        invalidateFloor();
+        invalidateCustomerViews();
+      },
+    );
 
     instance.on(SOCKET_EVENTS.SESSION_OPENED, () => {
-      dispatch(sessionApi.util.invalidateTags(['SessionList']));
+      later(sessionApi.util.invalidateTags(['SessionList']));
       invalidateFloor();
       invalidateCustomerViews();
     });
 
     instance.on(SOCKET_EVENTS.SESSION_CLOSED, (payload: RoundEventPayload) => {
       invalidateSession(payload?.sessionId);
-      dispatch(sessionApi.util.invalidateTags(['SessionList']));
-      dispatch(billingApi.util.invalidateTags(['BillingQueue', 'Export']));
-      dispatch(kitchenApi.util.invalidateTags(['Queue', 'Ready']));
+      later(sessionApi.util.invalidateTags(['SessionList']));
+      later(billingApi.util.invalidateTags(['BillingQueue', 'Export']));
+      later(kitchenApi.util.invalidateTags(['Queue', 'Ready']));
       invalidateFloor();
       invalidateCustomerViews();
     });
 
     const onServiceRequest = () => {
-      dispatch(serviceRequestApi.util.invalidateTags(['Queue', 'RequestList']));
-      dispatch(billingApi.util.invalidateTags(['BillingQueue']));
+      later(serviceRequestApi.util.invalidateTags(['Queue', 'RequestList']));
+      later(billingApi.util.invalidateTags(['BillingQueue']));
       invalidateFloor();
       invalidateCustomerViews();
     };
@@ -244,7 +381,7 @@ export const socketMiddleware: Middleware = (store) => {
           }
         }),
       );
-      dispatch(menuApi.util.invalidateTags(['Product']));
+      later(menuApi.util.invalidateTags(['Product']));
 
       // A guest's menu hides unavailable items entirely rather than greying
       // them out, so removing the line is the correct patch, not a flag flip.
@@ -263,7 +400,7 @@ export const socketMiddleware: Middleware = (store) => {
         );
         // An item that came *back* was not in the customer's list to patch.
         if (payload.isAvailable) {
-          dispatch(customerApi.util.invalidateTags(['Menu']));
+          later(customerApi.util.invalidateTags(['Menu']));
         }
       }
     });
@@ -271,17 +408,28 @@ export const socketMiddleware: Middleware = (store) => {
     instance.on(SOCKET_EVENTS.TABLE_STATUS, (payload?: { billMoved?: boolean }) => {
       invalidateFloor();
       // A bill moved or came back: the kitchen cards name the paying table.
-      if (payload?.billMoved) dispatch(kitchenApi.util.invalidateTags(['Queue']));
+      if (payload?.billMoved) later(kitchenApi.util.invalidateTags(['Queue']));
     });
   }
 
   return (next) => (action) => {
     if (socketConnectRequested.match(action)) {
+      const key =
+        action.payload.mode === 'customer' ? `customer:${action.payload.tableCode}` : 'staff';
+
+      // The same people asking again (the next screen, mid-navigation): keep
+      // the socket that is already open instead of dialling a new one.
+      if (socket && key === credentialKey) {
+        teardownTimer = clearTimer(teardownTimer);
+        return next(action);
+      }
+
       // Reconnecting with different credentials must not leave the old socket
       // in a room it should no longer be in.
-      socket?.disconnect();
+      if (socket) teardown();
 
       tableCode = action.payload.mode === 'customer' ? action.payload.tableCode : null;
+      credentialKey = key;
       dispatch(connectionChanged('connecting'));
 
       socket = io(SOCKET_URL, {
@@ -305,14 +453,23 @@ export const socketMiddleware: Middleware = (store) => {
       });
 
       attach(socket);
+      listenForWake(true);
       return next(action);
     }
 
     if (socketDisconnectRequested.match(action)) {
-      socket?.disconnect();
-      socket = null;
-      tableCode = null;
-      dispatch(connectionChanged('offline'));
+      // Not closed at once: the next screen usually asks for the same socket
+      // within a moment (see `NAV_GRACE_MS`).
+      teardownTimer = clearTimer(teardownTimer);
+      if (socket) teardownTimer = setTimeout(teardown, NAV_GRACE_MS);
+      return next(action);
+    }
+
+    // Signing out, a session that expired, or a new sign-in: close now, no
+    // grace. A socket kept from before belongs to whoever was signed in then,
+    // and is in their rooms; the next screen opens one for the new person.
+    if (signedOut.match(action) || signedIn.match(action)) {
+      if (socket && credentialKey === 'staff') teardown();
       return next(action);
     }
 

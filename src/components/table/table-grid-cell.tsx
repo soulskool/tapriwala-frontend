@@ -55,6 +55,13 @@ function TableGridCellComponent({ tile }: { tile: LiveTableTile }) {
           </span>
         ) : null}
 
+        {/* A note for the floor only; the bill never mentions it. */}
+        {tile.transferredFrom.length > 0 ? (
+          <span className="flex items-center gap-1 text-xs font-semibold">
+            <IconBillMoved aria-hidden className="size-3" /> From {tile.transferredFrom.join(', ')}
+          </span>
+        ) : null}
+
         {!isEmpty ? (
           <span className="text-xs tabular-nums opacity-80">
             {formatElapsed(tile.minutesOpen)} · {formatCurrencyShort(tile.runningTotal)}

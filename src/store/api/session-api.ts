@@ -203,10 +203,13 @@ export const sessionApi = createApi({
       ],
     }),
 
-    /** Waiter opened the wrong table. Needs a reason; always audit-logged. */
+    /**
+     * "M1's orders go to L1": takes over an empty L1 or joins L1's open order,
+     * and frees this table at once. Always audit-logged; the reason is optional.
+     */
     transferSession: builder.mutation<
       TableSession,
-      { sessionId: string; toTableId: string; reason: string }
+      { sessionId: string; toTableId: string; reason?: string }
     >({
       query: ({ sessionId, ...body }) => ({
         url: `/sessions/${sessionId}/transfer`,
@@ -214,10 +217,8 @@ export const sessionApi = createApi({
         body,
       }),
       transformResponse: unwrap<TableSession>,
-      invalidatesTags: (_result, _error, { sessionId }) => [
-        { type: 'Session', id: sessionId },
-        'SessionList',
-      ],
+      // Both tables' sessions change (one closes, one grows), so all of them.
+      invalidatesTags: ['Session', 'SessionList'],
     }),
 
     /**
