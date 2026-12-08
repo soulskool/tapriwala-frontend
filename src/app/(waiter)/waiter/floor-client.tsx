@@ -3,14 +3,15 @@
 import { useMemo, useState } from 'react';
 
 import { TableGrid } from '@/components/table/table-grid';
-import { ErrorState, LoadingBlock } from '@/components/ui/feedback';
+import { ErrorState, LoadingBlock, StaleNotice } from '@/components/ui/feedback';
+import { useAutoRecover } from '@/hooks/use-auto-recover';
 import { useCanWrite } from '@/hooks/use-can-write';
 import { ReadyToServeFeed } from '@/components/waiter/ready-to-serve-feed';
 import { ServiceRequestFeed } from '@/components/waiter/service-request-feed';
 import { ITEM_STATUS, SERVICE_REQUEST_STATUS } from '@/lib/constants';
 import type { OrderRound } from '@/lib/types';
 import { cn, formatCurrencyShort } from '@/lib/utils';
-import { apiErrorMessage } from '@/store/api/base-query';
+import { apiErrorMessage, staleDataMessage } from '@/store/api/base-query';
 import { useUnservedReadyQuery } from '@/store/api/kitchen-api';
 import { useUpdateRoundStatusMutation } from '@/store/api/session-api';
 import {
@@ -36,6 +37,7 @@ export function FloorClient() {
   const grid = useLiveGridQuery();
   const requests = useServiceRequestQueueQuery();
   const ready = useUnservedReadyQuery();
+  useAutoRecover(grid);
 
   const [updateRequest] = useUpdateRequestMutation();
   const [updateRoundStatus] = useUpdateRoundStatusMutation();
@@ -93,7 +95,9 @@ export function FloorClient() {
   }
 
   if (grid.isLoading) return <LoadingBlock label="Loading the floor…" />;
-  if (grid.isError) {
+  // Only with nothing to show. A failed refresh keeps the last floor up,
+  // with a line above it, rather than blanking every table mid-service.
+  if (grid.isError && !grid.data) {
     return (
       <ErrorState
         message={apiErrorMessage(grid.error, 'Could not load the floor')}
@@ -108,6 +112,13 @@ export function FloorClient() {
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-[1fr_22rem]">
       <div className="flex flex-col gap-4">
+        {grid.error ? (
+          <StaleNotice
+            message={staleDataMessage(grid.error)}
+            onRetry={() => void grid.refetch()}
+            busy={grid.isFetching}
+          />
+        ) : null}
         <div className="flex flex-wrap items-center gap-3">
           <Stat label="Tables in use" value={`${summary.occupied}/${summary.total}`} />
           <Stat label="Running total" value={formatCurrencyShort(summary.running)} />

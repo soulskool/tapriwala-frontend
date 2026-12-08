@@ -17,6 +17,7 @@ import { BillMove } from '@/components/waiter/bill-move';
 import { ItemPicker } from '@/components/waiter/item-picker';
 import { SessionRounds } from '@/components/waiter/session-rounds';
 import { TableTransfer } from '@/components/waiter/table-transfer';
+import { useAutoRecover } from '@/hooks/use-auto-recover';
 import { useCart } from '@/hooks/use-cart';
 import { OrderTypeToggle } from '@/components/ui/order-type-pill';
 import {
@@ -83,6 +84,7 @@ export function TableOrderClient({ tableId }: { tableId: string }) {
   const canPrintKot = canAccess(user, [ROLES.WAITER]);
 
   const grid = useLiveGridQuery();
+  useAutoRecover(grid);
   const tile = grid.data?.tables.find((entry) => entry.tableId === tableId);
   const sessionId = tile?.sessionId ?? null;
 
@@ -241,6 +243,16 @@ export function TableOrderClient({ tableId }: { tableId: string }) {
   }
 
   if (grid.isLoading) return <LoadingBlock label="Loading table…" />;
+
+  // No floor plan at all is a failed read, not a deleted table — say which.
+  if (grid.isError && !grid.data) {
+    return (
+      <ErrorState
+        message={apiErrorMessage(grid.error, 'Could not load the table')}
+        onRetry={() => void grid.refetch()}
+      />
+    );
+  }
 
   if (!tile) {
     return (

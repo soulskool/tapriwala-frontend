@@ -1,5 +1,7 @@
 import {
   fetchBaseQuery,
+  retry,
+  type BaseQueryApi,
   type BaseQueryFn,
   type FetchArgs,
   type FetchBaseQueryError,
@@ -51,7 +53,7 @@ function announceAuthExpired(): void {
  * anywhere means the shift's session died, and every screen should return to
  * the PIN pad rather than quietly rendering empty lists.
  */
-export const baseQuery: BaseQueryFn<string | FetchArgs, unknown, FetchBaseQueryError> = async (
+const authAwareBaseQuery: BaseQueryFn<string | FetchArgs, unknown, FetchBaseQueryError> = async (
   args,
   api,
   extraOptions,
@@ -67,6 +69,70 @@ export const baseQuery: BaseQueryFn<string | FetchArgs, unknown, FetchBaseQueryE
 
   return result;
 };
+
+// ─── Quiet retries ───────────────────────────────────────────────────────────
+
+/**
+ * Extra attempts after a read fails on the network.
+ *
+ * RTK's backoff is jittered and doubling — roughly 0.5 s, 1 s, then 2 s — so
+ * all of them fit in about four seconds, six at most: long enough to ride out a Wi-Fi blip
+ * or Safari dropping an idle connection, short enough that a real outage still
+ * shows up on screen. The jitter matters too: twenty devices that lost the
+ * same Wi-Fi at the same moment do not all come back in the same millisecond.
+ */
+export const MAX_QUERY_RETRIES = 3;
+
+/** nginx's answers while the API restarts behind it. */
+const GATEWAY_STATUSES = new Set([502, 503, 504]);
+
+/**
+ * True when the request probably never reached the API: no response at all,
+ * or nginx standing in for a backend that is restarting.
+ *
+ * Everything else (401, 403, 404, 409, 422, 429, 500) is an answer, and asking
+ * again would get the same answer — or, for a 429, make it worse.
+ */
+export function isTransientError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('status' in error)) return false;
+  const { status } = error as FetchBaseQueryError;
+  return (
+    status === 'FETCH_ERROR' ||
+    status === 'TIMEOUT_ERROR' ||
+    (typeof status === 'number' && GATEWAY_STATUSES.has(status))
+  );
+}
+
+/**
+ * Whether a failed request is asked again, by itself, without anyone seeing.
+ *
+ * Reads only. A write that failed on the network may well have reached the
+ * server and been applied — the reply is what got lost — so re-sending it is a
+ * second order or a second payment. Writes surface their error and a person
+ * decides. A device that knows it is offline is not retried either: the
+ * `online` event and the socket's reconnect re-read everything when it is back.
+ */
+export function shouldRetry(
+  error: unknown,
+  requestType: BaseQueryApi['type'],
+  attempt: number,
+): boolean {
+  if (requestType !== 'query') return false;
+  if (attempt > MAX_QUERY_RETRIES) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  return isTransientError(error);
+}
+
+/**
+ * What every API slice builds on: the auth-aware query, retried per
+ * `shouldRetry`, which also owns the attempt limit (RTK takes `maxRetries` or
+ * a condition, not both). A screen unmounting aborts the wait between
+ * attempts, so a waiter who walks away from a page leaves nothing running.
+ */
+export const baseQuery = retry(authAwareBaseQuery, {
+  retryCondition: (error, _args, { attempt, baseQueryApi }) =>
+    shouldRetry(error, baseQueryApi.type, attempt),
+});
 
 // ─── Envelope helpers ────────────────────────────────────────────────────────
 
@@ -153,6 +219,18 @@ export function apiFieldErrors(error: unknown): Record<string, string> {
   return Object.fromEntries(
     data.error.details.map((detail: FieldError) => [detail.field, detail.message]),
   );
+}
+
+/**
+ * The line over a list that failed to refresh but still has its last result.
+ *
+ * The list stays on screen — a kitchen mid-rush is better served by the board
+ * from ten seconds ago than by a red box — and this says it may be behind.
+ */
+export function staleDataMessage(error: unknown): string {
+  return isTransientError(error)
+    ? 'Reconnecting… showing the last update.'
+    : `${apiErrorMessage(error, 'Could not refresh')} Showing the last update.`;
 }
 
 /** True when the failure is a lost connection rather than a rejected request. */

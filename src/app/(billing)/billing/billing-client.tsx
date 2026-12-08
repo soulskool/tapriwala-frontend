@@ -5,14 +5,15 @@ import { useState } from 'react';
 
 import { CheckoutModal } from '@/components/billing/checkout-modal';
 import { CompletedBills } from '@/components/billing/completed-bills';
-import { EmptyState, ErrorState, LoadingBlock } from '@/components/ui/feedback';
+import { EmptyState, ErrorState, LoadingBlock, StaleNotice } from '@/components/ui/feedback';
 import { StatusPill } from '@/components/ui/status-pill';
+import { useAutoRecover } from '@/hooks/use-auto-recover';
 import { useCanWrite } from '@/hooks/use-can-write';
 import { SESSION_STATUS } from '@/lib/constants';
 import type { BillingQueueEntry, LiveTableTile } from '@/lib/types';
 import { IconBill, IconCheck, IconWarning } from '@/components/ui/icons';
 import { cn, formatCurrency, formatElapsed } from '@/lib/utils';
-import { apiErrorMessage } from '@/store/api/base-query';
+import { apiErrorMessage, staleDataMessage } from '@/store/api/base-query';
 import { useBillingQueueQuery } from '@/store/api/billing-api';
 import { useLiveGridQuery } from '@/store/api/table-api';
 
@@ -33,6 +34,7 @@ export function BillingQueueClient() {
   const [tab, setTab] = useState<Tab>('live');
   const queue = useBillingQueueQuery();
   const grid = useLiveGridQuery();
+  useAutoRecover(queue);
   /**
    * The table whose checkout pop-up is open. Opened straight from a card, so
    * the counter can print and take payment without leaving this list.
@@ -81,7 +83,8 @@ export function BillingQueueClient() {
 
   function LiveTab() {
     if (queue.isLoading) return <LoadingBlock label="Loading the counter…" />;
-    if (queue.isError) {
+    // Only with nothing to show; a failed refresh keeps the last queue up.
+    if (queue.isError && !queue.data) {
       return (
         <ErrorState
           message={apiErrorMessage(queue.error, 'Could not load the billing queue')}
@@ -92,6 +95,13 @@ export function BillingQueueClient() {
 
     return (
       <div className="flex flex-col gap-8">
+        {queue.error ? (
+          <StaleNotice
+            message={staleDataMessage(queue.error)}
+            onRetry={() => void queue.refetch()}
+            busy={queue.isFetching}
+          />
+        ) : null}
         <section aria-label="Waiting to be billed" className="flex flex-col gap-3">
           <h2 className="text-lg font-bold">
             Asked for the bill

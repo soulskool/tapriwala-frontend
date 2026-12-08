@@ -64,6 +64,41 @@ interface ErrorStateProps {
  * The backend writes messages meant for staff, so the job here is to show them
  * rather than replace them with "Something went wrong".
  */
+interface StaleNoticeProps {
+  message: string;
+  onRetry?: () => void;
+  /** A re-read is already in flight — the button says so and waits. */
+  busy?: boolean;
+}
+
+/**
+ * A refresh failed, but the last good list is still on screen below this.
+ *
+ * Amber, not red, and one line rather than a box: nothing is lost, the screen
+ * is only possibly behind, and the cards underneath are still the work.
+ */
+export function StaleNotice({ message, onRetry, busy = false }: StaleNoticeProps) {
+  return (
+    <div
+      role="status"
+      className="border-status-pending/40 bg-status-pending-soft flex flex-wrap items-center gap-2 rounded-xl border px-3 py-2"
+    >
+      <IconWarning aria-hidden className="text-status-pending size-4 shrink-0" />
+      <p className="text-status-pending-ink flex-1 text-sm font-medium">{message}</p>
+      {onRetry ? (
+        <button
+          type="button"
+          onClick={onRetry}
+          disabled={busy}
+          className="border-status-pending/40 bg-surface text-status-pending-ink rounded-lg border px-3 py-1 text-sm font-semibold disabled:opacity-60"
+        >
+          {busy ? 'Retrying…' : 'Retry now'}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export function ErrorState({ message, onRetry }: ErrorStateProps) {
   return (
     <div
