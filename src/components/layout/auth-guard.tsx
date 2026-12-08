@@ -5,7 +5,9 @@ import { useEffect, type ReactNode } from 'react';
 
 import { LoadingBlock } from '@/components/ui/feedback';
 import type { Role } from '@/lib/constants';
+import { useAutoRecover } from '@/hooks/use-auto-recover';
 import { useMeQuery } from '@/store/api/auth-api';
+import { isTransientError } from '@/store/api/base-query';
 import { useAppDispatch, useAppSelector } from '@/store/hooks';
 import { canAccess, profileConfirmed, signedOut } from '@/store/slices/auth-slice';
 import { useSocketSync } from '@/store/socket/use-socket-sync';
@@ -32,7 +34,11 @@ export function AuthGuard({ allow, children }: AuthGuardProps) {
   const dispatch = useAppDispatch();
   const user = useAppSelector((state) => state.auth.user);
 
-  const { data: profile, isError, isLoading } = useMeQuery();
+  const me = useMeQuery();
+  const { data: profile, isError, isLoading, error } = me;
+  // A check that never reached the server is asked again, so a deactivated
+  // account is still caught once the Wi-Fi is back.
+  useAutoRecover(me);
 
   // The socket authenticates by the same cookie, so it can open as soon as
   // this screen mounts; the server rejects it if the cookie is not valid.
@@ -42,12 +48,15 @@ export function AuthGuard({ allow, children }: AuthGuardProps) {
     if (profile) dispatch(profileConfirmed(profile));
   }, [profile, dispatch]);
 
+  // Signed out only when the server said no. A Wi-Fi blip on this check used
+  // to send a cook to the PIN pad mid-rush; now the cached identity keeps the
+  // screen up while the check is retried.
   useEffect(() => {
-    if (isError) {
+    if (isError && !isTransientError(error)) {
       dispatch(signedOut());
       router.replace('/login');
     }
-  }, [isError, dispatch, router]);
+  }, [isError, error, dispatch, router]);
 
   const permitted = canAccess(user, allow);
 

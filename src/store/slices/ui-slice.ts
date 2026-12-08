@@ -1,9 +1,7 @@
 import { createSlice, nanoid, type PayloadAction } from '@reduxjs/toolkit';
 
-import type { KitchenStation } from '@/lib/constants';
-
 /**
- * Cross-screen UI state: toasts, socket health, and the KDS station filter.
+ * Cross-screen UI state: toasts, socket health and the KDS chime.
  *
  * Deliberately small. Anything the server owns belongs in RTK Query, not here.
  */
@@ -28,8 +26,6 @@ interface UiState {
    * it did not is the single worst failure this system can have.
    */
   connection: ConnectionState;
-  /** Phase 3 splits the KDS by station; the filter is already wired. */
-  kitchenStationFilter: KitchenStation | 'all';
   /** Audible alert on a new KDS ticket, toggled by the kitchen. */
   kitchenSoundEnabled: boolean;
 }
@@ -37,7 +33,6 @@ interface UiState {
 const initialState: UiState = {
   toasts: [],
   connection: 'connecting',
-  kitchenStationFilter: 'all',
   kitchenSoundEnabled: true,
 };
 
@@ -63,22 +58,13 @@ const uiSlice = createSlice({
       state.connection = action.payload;
     },
 
-    kitchenStationFilterChanged(state, action: PayloadAction<KitchenStation | 'all'>) {
-      state.kitchenStationFilter = action.payload;
-    },
-
     kitchenSoundToggled(state) {
       state.kitchenSoundEnabled = !state.kitchenSoundEnabled;
     },
   },
 });
 
-export const {
-  toastPushed,
-  toastDismissed,
-  connectionChanged,
-  kitchenStationFilterChanged,
-  kitchenSoundToggled,
-} = uiSlice.actions;
+export const { toastPushed, toastDismissed, connectionChanged, kitchenSoundToggled } =
+  uiSlice.actions;
 
 export default uiSlice.reducer;
