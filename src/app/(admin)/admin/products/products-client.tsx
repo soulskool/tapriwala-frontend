@@ -1,7 +1,7 @@
 'use client';
 
 import Image from 'next/image';
-import { IconDelete, IconProducts } from '@/components/ui/icons';
+import { IconDelete, IconDownload, IconProducts } from '@/components/ui/icons';
 import { useRef, useState } from 'react';
 
 import { Button } from '@/components/ui/button';
@@ -12,10 +12,12 @@ import { Modal } from '@/components/ui/modal';
 import { useCanWrite } from '@/hooks/use-can-write';
 import { useDebouncedValue } from '@/hooks/use-debounce';
 import { KITCHEN_STATIONS, KITCHEN_STATION_VALUES } from '@/lib/constants';
+import { cafeToday } from '@/lib/sales-dates';
 import type { Product } from '@/lib/types';
 import { cn, formatCurrency } from '@/lib/utils';
 import { apiErrorMessage, apiFieldErrors } from '@/store/api/base-query';
 import {
+  downloadMenuXlsx,
   useCreateProductMutation,
   useDeleteProductMutation,
   useDeleteProductImageMutation,
@@ -90,6 +92,7 @@ export function ProductsClient() {
   const [formError, setFormError] = useState<unknown>(null);
   const [deleting, setDeleting] = useState<Draft | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [downloading, setDownloading] = useState(false);
   const [imageTargetId, setImageTargetId] = useState<string | null>(null);
 
   // The server has already applied the search and the inactive filter.
@@ -127,6 +130,22 @@ export function ProductsClient() {
     }
   }
 
+  async function handleDownload() {
+    setDownloading(true);
+    try {
+      await downloadMenuXlsx(`menu-${cafeToday()}.xlsx`);
+    } catch (error) {
+      dispatch(
+        toastPushed(
+          error instanceof Error ? error.message : 'Could not download the menu',
+          'error',
+        ),
+      );
+    } finally {
+      setDownloading(false);
+    }
+  }
+
   if (products.isLoading) return <LoadingBlock label="Loading the menu…" />;
   if (products.isError) {
     return (
@@ -160,6 +179,16 @@ export function ProductsClient() {
           aria-label="Search the menu"
           className="min-h-touch border-line bg-surface min-w-56 flex-1 rounded-xl border px-4"
         />
+
+        {/* Read-only, so a view-only admin gets it too. */}
+        <Button
+          variant="secondary"
+          onClick={() => void handleDownload()}
+          isLoading={downloading}
+          leadingIcon={<IconDownload aria-hidden className="size-4" />}
+        >
+          Excel
+        </Button>
 
         {canEdit ? (
           <Button onClick={() => setEditing({ ...EMPTY_DRAFT })}>+ Add item</Button>

@@ -1,5 +1,6 @@
 import { createApi } from '@reduxjs/toolkit/query/react';
 
+import { API_BASE_URL } from '@/lib/api-config';
 import type { ApiEnvelope, MenuCategory, Paginated, Product } from '@/lib/types';
 import { baseQuery, unwrap, unwrapPaginated } from './base-query';
 
@@ -152,6 +153,35 @@ export const menuApi = createApi({
     }),
   }),
 });
+
+/**
+ * The whole menu as an Excel workbook — every item not deleted, retired ones
+ * included. Outside RTK Query like the other downloads: a blob has no business
+ * in the store.
+ */
+export async function downloadMenuXlsx(filename: string): Promise<void> {
+  const response = await fetch(`${API_BASE_URL}/products/export/xlsx`, {
+    credentials: 'include',
+  });
+
+  if (!response.ok) {
+    let message = 'Could not download the menu';
+    try {
+      const body = (await response.json()) as { error?: { message?: string } };
+      if (body.error?.message) message = body.error.message;
+    } catch {
+      /* a non-JSON failure keeps the default message */
+    }
+    throw new Error(message);
+  }
+
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}
 
 export const {
   useStaffMenuQuery,
